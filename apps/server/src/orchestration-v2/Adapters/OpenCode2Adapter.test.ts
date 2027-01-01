@@ -4841,8 +4841,11 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           yield* Effect.promise(() => gate.waitForReached("late-permission"));
           gate.release("late-permission");
         }
-        yield* TestClock.adjust("2 minutes");
+        yield* TestClock.adjust("1 second");
         assert.equal(harness.requests().length, 0);
+        yield* TestClock.adjust(source === "lists" ? "5 seconds" : "2 minutes");
+        // A stalled history read expires, so the permission and form lists can still load.
+        assert.equal(harness.requests().length, source === "lists" ? 2 : 0);
         yield* Deferred.succeed(resume, undefined);
         yield* turn.respond({
           requestId: (yield* turn.awaitRequest((r) => r.kind !== "user_input")).id,
@@ -5250,6 +5253,26 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           );
         }
       }),
+  );
+
+  it.effect("continues reading live events when reconnect history returns 500", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq("<any>", PROMPT_ID),
+        { type: "runtime_exit", status: "success" },
+        out("event.subscribe"),
+        ...activeSeq({ [SESSION]: { type: "running" } }),
+        ...req("message.list", "<any>", {
+          status: 500,
+          body: { _tag: "UnknownError", message: "busy" },
+        }),
+        ...openRequests(),
+        textEnded("msg_after_recovery", "Still here."),
+        execOk(),
+      ]);
+      assert.equal((yield* thread.turn("hi")).terminal.status, "completed");
+      assert.include(asstTexts(harness), "Still here.");
+    }),
   );
 
   it.effect("keeps blocks completed by history closed when the new stream catches up", () =>

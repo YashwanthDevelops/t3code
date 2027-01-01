@@ -5231,7 +5231,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         Stream.takeUntil((message) => message.id === start),
         Stream.runCollect,
         Effect.catchTags({ SessionNotFoundError: () => Effect.succeed(null) }),
+        // History is per session. Retrying the shared reconnect here stalls every live turn.
+        Effect.timeout("5 seconds"),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not recover OpenCode session history", {
+            sessionId,
+            cause,
+          }).pipe(Effect.as(undefined)),
+        ),
       );
+      if (read === undefined) return undefined;
       return yield* lock.withPermit(
         Effect.gen(function* () {
           if (state.active !== turn) return undefined;
