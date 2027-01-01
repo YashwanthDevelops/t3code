@@ -1634,7 +1634,14 @@ export const layerWithOptions = (
       // replacement session.
       const writeReleasedToolCallEvents = Effect.fn(
         "ProviderSessionManager.writeReleasedToolCallEvents",
-      )(function* (released: ReleasedProviderThread, releasedAt: DateTime.Utc) {
+      )(function* (
+        released: Pick<
+          ReleasedProviderThread,
+          "threadId" | "providerSessionId" | "providerThreadId" | "driver"
+        >,
+        releasedAt: DateTime.Utc,
+        survivingTasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask> = [],
+      ) {
         const { threadId, providerSessionId, providerThreadId, driver } = released;
         const readCutOff = projectionStore
           .getThreadRecords(threadId, ["turnItems"], {
@@ -1646,6 +1653,7 @@ export const layerWithOptions = (
               projection.turnItems.filter(
                 (item) =>
                   item.providerThreadId === providerThreadId &&
+                  !rosterTaskOfItem(item, survivingTasks) &&
                   DateTime.isLessThanOrEqualTo(item.startedAt ?? item.updatedAt, releasedAt),
               ),
             ),
@@ -2185,14 +2193,39 @@ export const layerWithOptions = (
                   if (input.cancelIdleFiber !== false) {
                     yield* cancelIdleFiber(entry.idleFiber);
                   }
-                  const afterDrain = Effect.forEach(
-                    releasedProviderThreads,
-                    (thread) =>
-                      writeReleasedToolCallEvents(thread, releasedAt).pipe(
-                        Effect.andThen(writeReleasedSubagentEvents(thread, releasedAt)),
-                      ),
-                    { discard: true },
-                  ).pipe(logReleaseFailure(input.providerSessionId));
+                  const afterDrain = Effect.gen(function* () {
+                    const release = { entry, reason: input.reason, releasedAt, ...detachedThread };
+                    yield* writeReleasedRuntimeRequestEvents(release).pipe(
+                      entry.requestEventPermit.withPermits(1),
+                      logReleaseFailure(input.providerSessionId),
+                    );
+                    for (const thread of releasedProviderThreads) {
+                      yield* writeReleasedToolCallEvents(thread, releasedAt);
+                      yield* writeReleasedSubagentEvents(thread, releasedAt);
+                    }
+                    if (entry.runtime.backgroundTasksEndWithProcess === true) return;
+                    // Shared runtimes can keep background work alive beyond the subscription.
+                    for (const threadId of releasedThreadIds(release)) {
+                      const { providerThreads } = yield* projectionStore.getThreadRecords(
+                        threadId,
+                        ["providerThreads"],
+                        { providerThreadSessionId: input.providerSessionId },
+                      );
+                      for (const thread of providerThreads) {
+                        if (thread.ownerNodeId !== null) continue;
+                        yield* writeReleasedToolCallEvents(
+                          {
+                            threadId,
+                            providerSessionId: input.providerSessionId,
+                            providerThreadId: thread.id,
+                            driver: thread.driver,
+                          },
+                          releasedAt,
+                          thread.pendingBackgroundTasks,
+                        );
+                      }
+                    }
+                  }).pipe(logReleaseFailure(input.providerSessionId));
                   let interrupted: ReadonlyArray<SessionSubscriber> = [];
                   if (input.gracefulSubscribers === true) {
                     yield* endSubscribers(entry, afterDrain);

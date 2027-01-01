@@ -2505,9 +2505,9 @@ it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops",
   }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 sweeps a released thread's cut-off tool calls once, not once per subscriber",
-  () =>
+it.effect.each([true, false])(
+  "ProviderSessionManagerV2 sweeps cut-off calls once after drain (background work ends with process: %s)",
+  (backgroundTasksEndWithProcess) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const sweeps: ToolCallSweepGate = {
@@ -2565,14 +2565,23 @@ it.effect(
         // Every subscriber has closed, so each post-drain sweep has been started.
         yield* Effect.yieldNow;
 
-        // One sweep for the release records and one post-drain sweep for the single thread.
+        // A runtime that keeps background work only sweeps foreground calls after drain.
+        if (!backgroundTasksEndWithProcess)
+          assert.equal(yield* Queue.take(sweeps.arrivals), threadId);
         const sweepsStarted = yield* Queue.size(sweeps.arrivals);
         yield* Deferred.succeed(sweeps.gate, undefined);
-        assert.isAtMost(sweepsStarted, 2);
+        assert.isAtMost(sweepsStarted, backgroundTasksEndWithProcess ? 2 : 0);
       });
 
       yield* effect.pipe(
-        Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, toolCallSweepGate: sweeps })),
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            backgroundTasksEndWithProcess,
+            toolCallSweepGate: sweeps,
+          }),
+        ),
       );
     }),
 );
