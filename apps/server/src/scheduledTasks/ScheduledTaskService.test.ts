@@ -276,6 +276,32 @@ it.effect("recovers a run whose release write failed without launching it again"
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("retries a failed startup write without blocking other tasks", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-09-09T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(now));
+    for (const id of ["blocked", "healthy"]) {
+      yield* insertRow(sql, { id, next: null, enabled: 0, status: "running" }, now);
+    }
+    yield* sql`CREATE TRIGGER fail_write BEFORE UPDATE OF last_run_status ON scheduled_tasks
+      WHEN OLD.task_id = 'blocked' AND OLD.last_run_status = 'running'
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+    const status = sql<{
+      status: string;
+    }>`SELECT last_run_status AS status FROM scheduled_tasks ORDER BY task_id`.pipe(
+      Effect.map((rows) => rows.map((row) => row.status)),
+    );
+    yield* Effect.gen(function* () {
+      yield* ScheduledTaskService.ScheduledTaskService;
+      assert.deepEqual(yield* status, ["running", "failed"]);
+      yield* sql`DROP TRIGGER fail_write`;
+      yield* TestClock.adjust("10 seconds");
+      assert.deepEqual(yield* status, ["failed", "failed"]);
+    }).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "releases interrupted runs on startup and still executes due tasks, skipping corrupt rows",
   () =>

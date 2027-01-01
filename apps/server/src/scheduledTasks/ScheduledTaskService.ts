@@ -2271,11 +2271,11 @@ export const layer = Layer.effect(
       const rows = yield* selectAllRows();
       const stuck = rows.filter((row) => row.last_run_status === "running");
       if (stuck.length === 0) return;
-      const now = yield* localNow;
       yield* Effect.forEach(
         stuck,
-        (row) =>
-          Effect.gen(function* () {
+        (initial) => {
+          const recover = Effect.fnUntraced(function* (row: ScheduledTaskRow) {
+            const now = yield* localNow;
             const decoded = yield* Effect.result(decodeRow(row));
             if (Result.isSuccess(decoded)) {
               const task = decoded.success;
@@ -2357,7 +2357,7 @@ export const layer = Layer.effect(
                       WHERE task_id IS ${row.task_id} AND state = 'running'
                         AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
                     ) THEN 0 ELSE 1 END
-                WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
+                WHERE task_id IS ${row.task_id} AND last_run_status = 'running' AND last_run_at IS ${row.last_run_at}
               `;
               return;
             }
@@ -2375,9 +2375,34 @@ export const layer = Layer.effect(
                     WHERE task_id IS ${row.task_id} AND state = 'running'
                         AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
                   ) THEN 0 ELSE 1 END
-              WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
+              WHERE task_id IS ${row.task_id} AND last_run_status = 'running' AND last_run_at IS ${row.last_run_at}
             `;
-          }),
+          });
+          return recover(initial).pipe(
+            Effect.catch((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("Could not reset interrupted schedule task run", {
+                  taskId: initial.task_id,
+                  cause,
+                });
+                // The task can be edited or run again while the database is unavailable.
+                const retry = sql.withTransaction(
+                  Effect.gen(function* () {
+                    const [current] = yield* sql<ScheduledTaskRow>`
+                      SELECT * FROM scheduled_tasks WHERE task_id IS ${initial.task_id}
+                        AND last_run_status = 'running' AND last_run_at IS ${initial.last_run_at}
+                    `;
+                    if (current) yield* recover(current);
+                  }),
+                );
+                failedReleases.set(
+                  "startup:" + initial.task_id,
+                  retry.pipe(Effect.andThen(notifyChanged), Effect.isSuccess),
+                );
+              }),
+            ),
+          );
+        },
         { concurrency: 1, discard: true },
       );
       yield* notifyChanged;
